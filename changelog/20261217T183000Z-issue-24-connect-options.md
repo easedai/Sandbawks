@@ -13,3 +13,6 @@ sandbox has no explicit mode. Malformed connect fields also leave the sandbox un
 The router tests cover both routes, the two persistence modes, timeout scope, invalid input and
 the bodyless path. The Python SDK lifecycle test reconnects with a different timeout and checks
 the deadline returned by `get_info()`.
+
+The router regression also checks tenant template lookup for inherited filesystem mode,
+volume-claim inference, a missing template and an unavailable template.

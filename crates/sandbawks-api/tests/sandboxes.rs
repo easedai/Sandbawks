@@ -1004,3 +1004,111 @@ async fn connect_requires_update_scope_only_when_a_timeout_is_supplied() {
     assert!(after.status.unwrap().last_activity_timestamp.is_none());
     assert_eq!(post_connect(app, uri, "{}").await.0, StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn connect_reboot_resolves_inherited_mode_through_the_tenant_template() {
+    use sandbawks_api::tenant_client::TenantClients;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let template = |settings: Value| {
+        let mut spec = json!({
+            "image": "local", "defaultRuntimeClass": "gvisor", "defaultTimeoutSeconds": 600,
+            "defaultResources": {"cpu": "1", "memory": "1Gi"}
+        });
+        spec.as_object_mut()
+            .unwrap()
+            .extend(settings.as_object().unwrap().clone());
+        json!({"apiVersion":"sandbawks.dev/v1alpha1", "kind":"SandboxTemplate",
+               "metadata":{"name":"tpl"}, "spec":spec})
+    };
+    let kube_error = |code, reason| {
+        json!({
+            "apiVersion":"v1", "kind":"Status", "status":"Failure", "reason":reason,
+            "message":reason, "code":code
+        })
+    };
+    for (label, status, reply, accepts_reboot) in [
+        (
+            "explicit template mode",
+            200,
+            template(json!({"persistenceMode":"Filesystem"})),
+            true,
+        ),
+        (
+            "template claims",
+            200,
+            template(json!({"volumeClaimTemplates":[
+                {"metadata":{"name":"data"}, "spec":{"storage":"1Gi"}}
+            ]})),
+            true,
+        ),
+        ("missing template", 404, kube_error(404, "NotFound"), false),
+        (
+            "unavailable template",
+            503,
+            kube_error(503, "ServiceUnavailable"),
+            false,
+        ),
+    ] {
+        let mut state = fixture_state();
+        let requested = Arc::new(AtomicBool::default());
+        let observed = requested.clone();
+        let client = kube::Client::new(
+            tower::service_fn(move |req: Request<kube::client::Body>| {
+                assert_eq!(req.method(), "GET");
+                assert_eq!(
+                    req.uri().path(),
+                    "/apis/sandbawks.dev/v1alpha1/namespaces/team-acme/sandboxtemplates/tpl"
+                );
+                observed.store(true, Ordering::Relaxed);
+                let body = serde_json::to_vec(&reply).unwrap();
+                async move {
+                    Ok::<_, std::convert::Infallible>(
+                        axum::http::Response::builder()
+                            .status(status)
+                            .header("content-type", "application/json")
+                            .body(kube::client::Body::from(body))
+                            .unwrap(),
+                    )
+                }
+            }),
+            "team-acme",
+        );
+        state.tenant_clients = Arc::new(TenantClients::fixed(client));
+        let sandbox = paused_sandbox("sbx-inherited", chrono::Duration::hours(1), 600);
+        assert!(sandbox.spec.persistence_mode.is_none());
+        state
+            .sandbox_ops()
+            .create("team-acme", sandbox)
+            .await
+            .unwrap();
+
+        let (status, response) = post_connect(
+            sandboxes_router(state.clone()),
+            "/v2/sandboxes/sbx-inherited/connect",
+            r#"{"memory":false,"timeout":53}"#,
+        )
+        .await;
+        assert!(
+            requested.load(Ordering::Relaxed),
+            "{label}: no tenant template GET"
+        );
+        let after = state
+            .sandbox_ops()
+            .get("team-acme", "sbx-inherited")
+            .await
+            .unwrap();
+        if accepts_reboot {
+            assert_eq!(status, StatusCode::CREATED, "{label}: {response}");
+            assert_eq!(after.spec.desired_phase, Some(SandboxPhase::Running));
+            assert_eq!(after.spec.timeout_seconds, 53);
+            assert!((48..=53).contains(&seconds_until_deadline(&after)));
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {response}");
+            assert_eq!(response["code"], "unsupported_resume_mode");
+            assert_eq!(after.spec.timeout_seconds, 600);
+            assert_eq!(after.spec.desired_phase, Some(SandboxPhase::Paused));
+            assert!(after.status.unwrap().last_activity_timestamp.is_none());
+        }
+    }
+}
